@@ -2,6 +2,8 @@ import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 import { wardrobeImportApi } from "./scripts/import-job-api.mjs";
 import { responsiveImageApi } from "./scripts/responsive-image-api.mjs";
+import { purchaseEvaluationApi } from "./scripts/purchase-evaluation-api.mjs";
+import { outfitDecisionApi } from "./scripts/outfit-decision-api.mjs";
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
@@ -21,6 +23,6 @@ export default defineConfig(({ mode }) => {
       port: 4173,
       allowedHosts: ["localhost"],
     },
-    plugins: [react(), responsiveImageApi(), wardrobeImportApi({ env })],
+    plugins: [react(), responsiveImageApi(), wardrobeImportApi({ env }), purchaseEvaluationApi({ env }), outfitDecisionApi({ env })],
   };
 });

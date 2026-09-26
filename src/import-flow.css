@@ -176,6 +176,7 @@
   opacity: 0;
   transition: transform 520ms var(--import-ease), opacity 180ms ease;
 }
+.import-popover--review { width: min(1120px, 100%); max-height: calc(100dvh - 48px); }
 
 .import-popover-backdrop.is-open .import-popover,
 .import-popover-backdrop[data-open="true"] .import-popover { transform: none; opacity: 1; }
@@ -235,8 +236,12 @@
 .import-card.is-rejected { opacity: 0.55; }
 .import-card.is-selected { border-color: rgba(36, 35, 31, 0.48); background: rgba(255, 255, 255, 0.7); }
 
-.import-editor { display: grid; grid-template-columns: minmax(140px, 0.8fr) minmax(0, 1.2fr); gap: 20px; }
-.import-editor__preview { width: 100%; max-height: 360px; object-fit: contain; background: var(--import-ivory); border-radius: 16px; }
+.import-editor { display: grid; grid-template-columns: minmax(230px, .72fr) minmax(0, 1.28fr); gap: 26px; align-items: start; }
+.import-editor__image-card { position: sticky; top: 0; overflow: hidden; border: 1px solid var(--import-line); border-radius: 18px; background: #fffdfa; }
+.import-editor__preview { display: block; width: 100%; max-height: 540px; min-height: 280px; object-fit: contain; background: var(--import-ivory); }
+.import-editor__image-card p { margin: 0; padding: 12px 16px; color: var(--import-muted); font-size: 11px; letter-spacing: .02em; }
+.import-editor .import-fields { gap: 16px; }
+.import-editor .import-card__detail { font-size: 13px; line-height: 1.5; }
 .import-cleanup-editor { display: grid; gap: 14px; }
 .import-cleanup-editor > .import-card__detail { max-width: 680px; line-height: 1.45; }
 .import-cleanup-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -286,7 +291,8 @@
   .import-cleanup-editor + .import-card-list { margin-top: 22px; }
   .import-card-list + .import-actions { margin-top: 22px; }
   .import-editor { grid-template-columns: 1fr; }
-  .import-editor__preview { max-height: 240px; }
+  .import-editor__image-card { position: static; }
+  .import-editor__preview { max-height: 260px; min-height: 180px; }
 }
 
 @media (hover: none) and (pointer: coarse) {
