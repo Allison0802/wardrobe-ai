@@ -35,3 +35,33 @@ test('shared editor keeps fixed hue choices and clean visible labels across garm
     await vite.close();
   }
 });
+
+test('compact review shows the crop and review flags, expanding for invalid hidden details', async t => {
+  const vite = await createServer({ configFile: false, plugins: [react()], optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true } });
+  t.after(() => vite.close());
+  const { GarmentReview, reviewIssues } = await vite.ssrLoadModule('/src/GarmentMetadataEditor.jsx');
+  const value = {
+    name: 'Long linen shirt', category: 'top', subcategory: 'shirt',
+    color: { hue: 'blue', accent_hues: [], saturation: 'muted', value: 'medium' },
+    physical: { fit: 'regular', material: ['linen_like'], texture: ['crisp'], pattern: 'solid', length: 'hip', warmth: 'light' },
+    style: { structure: 3, expression: 1, formality: 2 },
+  };
+  const metadata = { ...value, bounding_box: [0, 0, 500, 500], confidence: {
+    name: 0.65, physical: { warmth: 0.64 }, color: { value: 0.5 }, style: { expression: 0.9 },
+  } };
+  const render = draft => renderToStaticMarkup(React.createElement(GarmentReview, {
+    metadata, value: draft, image: '/crop.webp', onChange: () => {},
+  }));
+  const compact = render(value);
+  assert.match(compact, /src="\/crop.webp".*Long linen shirt.*Top · Shirt.*Blue/);
+  assert.match(compact, /Check warmth, brightness</);
+  assert.match(compact, /aria-expanded="false".*Edit details/);
+  assert.doesNotMatch(compact, /metadata-editor/);
+  assert.deepEqual(reviewIssues(metadata, value), []);
+  const mismatch = { ...value, color: { ...value.color, hue: 'black' } };
+  assert.equal(reviewIssues(metadata, mismatch)[0].code, 'hue_saturation_mismatch');
+  assert.match(render(mismatch), /Choose Neutral saturation.*aria-expanded="true".*metadata-editor.*data-field="Saturation"/);
+  const missing = { ...value, physical: { ...value.physical, material: [] } };
+  assert.match(render(missing), /Choose at least one material.*data-field="Material"/);
+  assert.match(render({ ...value, name: ' ' }), /Enter a name.*data-field="Name"/);
+});

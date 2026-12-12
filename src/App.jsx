@@ -104,7 +104,7 @@ export function App() {
 
   return <div className={`app-shell${selectedItem ? ' has-selection' : ''}`}>
     <nav className="app-navigation" aria-label="Main navigation"><button type="button" aria-pressed={page === 'wardrobe'} onClick={() => setPage('wardrobe')}>Wardrobe</button><button type="button" aria-pressed={page === 'purchase'} onClick={() => { setPage('purchase'); setSelectedId(null); }}>Potential Purchase</button><button type="button" aria-pressed={page === 'outfits'} onClick={() => setPage('outfits')}>Outfits</button></nav>
-    <div hidden={page !== 'purchase'}><PurchasePage /></div>
+    <div hidden={page !== 'purchase'}><PurchasePage items={items} /></div>
     <div hidden={page !== 'outfits'}><OutfitsPage items={items} onOpenItem={setSelectedId} /></div>
     <div hidden={page !== 'wardrobe'}>
     <main className="gallery-pane"><header className="gallery-header">

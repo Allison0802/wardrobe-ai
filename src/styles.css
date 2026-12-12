@@ -968,11 +968,9 @@ button { font: inherit; }
 .purchase-selection input[type="radio"] { width: 18px; height: 18px; align-self: center; }
 .purchase-selection span { grid-column: 1 / -1; }
 .purchase-review { padding: 24px; border: 1px solid #d8d1c5; border-radius: 18px; background: #f8f6f0; min-width: 0; }
-.purchase-candidate { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(0, 1.2fr); gap: 26px; align-items: start; }
-.purchase-crop { width: 100%; max-height: 540px; object-fit: contain; border: 1px solid #ded9cf; border-radius: 16px; background: #f1ece2; position: sticky; top: 24px; }
-.purchase-price { display: flex; gap: 20px; margin-top: 24px; }
-.purchase-price label { display: grid; gap: 8px; }
-.purchase-price input { width: 160px; padding: 10px; background: transparent; border: 1px solid #aaa59b; border-radius: 4px; color: inherit; }
+.purchase-price { display: grid; grid-template-columns: minmax(0, 2fr) minmax(92px, 1fr); gap: 12px; margin: 16px 0; }
+.purchase-price label, .custom-situation { display: grid; gap: 7px; font-size: 14px; font-weight: 600; }
+.purchase-price input, .custom-situation input { width: 100%; min-width: 0; padding: 11px; background: white; border: 1px solid var(--line); border-radius: 8px; color: inherit; font: 400 16px "Instrument Sans Variable", sans-serif; }
 .purchase-note { color: #625f57; font-size: 14px; }
 .purchase-error { color: #9b2929; }
 .purchase-results { margin-top: 40px; }
@@ -988,10 +986,8 @@ button { font: inherit; }
 .purchase-matches small { overflow-wrap: anywhere; font-size: 11px; }
 .purchase-matches span { font-size: 13px; }
 @media (max-width: 700px) {
-  .purchase-candidate { grid-template-columns: 1fr; }
-  .purchase-crop { position: static; max-height: 360px; }
-  .purchase-scores { grid-template-columns: repeat(2, 1fr); }
-  .purchase-price { flex-wrap: wrap; }
+  .purchase-scores { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .purchase-scores article { padding: 12px; font-size: 14px; }
   .purchase-review { padding: 14px; }
 }
 
@@ -1013,7 +1009,6 @@ button { font: inherit; }
 .outfit-picker label.selected { border-color: #333b31; background: #e5eadf; }
 .outfit-picker input { position: absolute; top: 12px; left: 12px; width: 18px; height: 18px; accent-color: #333b31; }
 .outfit-picker img { width: 100%; height: 130px; object-fit: contain; border-radius: 7px; background: #f0ece3; }
-.outfit-form > .primary-button { justify-self: start; }
 .outfit-results { margin-top: 42px; }
 .outfit-result-grid { display: grid; gap: 16px; }
 .outfit-result-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
@@ -1025,6 +1020,53 @@ button { font: inherit; }
 .outfit-pieces img { width: 100%; height: 150px; object-fit: contain; background: #f0ece3; }
 .outfit-pieces span { display: block; margin-top: 5px; }
 .outfit-scores { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
-.outfit-scores span { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #ded9cf; border-radius: 8px; padding: 8px 10px; background: #f8f6f0; font-size: 12px; }
+.outfit-scores span { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; border: 1px solid #ded9cf; border-radius: 8px; padding: 8px 10px; background: #f8f6f0; font-size: 12px; }
 .outfit-scores em { color: #9b2929; font-style: normal; }
-@media (max-width: 700px) { .outfit-fields, .outfit-style { grid-template-columns: 1fr; } .outfit-pieces button { width: 120px; } .outfit-pieces img { height: 120px; } }
+@media (max-width: 700px) { .outfit-fields, .outfit-style { grid-template-columns: 1fr; } .outfit-pieces button { width: calc(50% - 6px); } .outfit-pieces img { height: 120px; } }
+
+/* Keep the crop and its label together in both review flows. */
+.garment-review, .review-summary > div, .purchase-lead > div { min-width: 0; overflow-wrap: anywhere; }
+.review-summary, .purchase-lead { display: flex; align-items: center; gap: 18px; }
+.review-summary img, .purchase-lead img { width: 33%; max-width: 178px; aspect-ratio: 4 / 5; border-radius: 10px; object-fit: contain; background: #eee9df; }
+.review-summary strong { display: block; font-size: 20px; letter-spacing: -.02em; line-height: 1.2; }
+.review-summary div > span { display: flex; align-items: center; gap: 7px; margin-top: 7px; font-size: 14px; color: var(--muted); }
+.review-flags, .review-errors { color: var(--accent); font-size: 14px; font-weight: 600; margin: 12px 0 0; }
+.review-toggle, .review-errors button { display: block; min-height: 44px; background: transparent; border: none; padding: 5px 0; text-align: left; text-decoration: underline; text-underline-offset: 4px; color: inherit; cursor: pointer; font-size: 14px; }
+.review-toggle:disabled { text-decoration: none; cursor: default; }
+.garment-review .metadata-section { padding: 14px; }
+.purchase-page, .outfits-page { overflow-wrap: anywhere; }
+.purchase-page > form, .outfit-form { max-width: 720px; }
+.purchase-page header p, .outfits-page header p { margin: 0; color: var(--muted); }
+.purchase-upload { gap: 8px; font-size: 14px; font-weight: 600; }
+.purchase-upload input { max-width: 100%; font: inherit; font-weight: 400; }
+.purchase-upload input::file-selector-button { background: #fffdfa; border: 1px solid var(--line); border-radius: 8px; min-height: 44px; padding-inline: 14px; margin-right: 10px; cursor: pointer; font: inherit; }
+.purchase-note { margin-bottom: 0; }
+.purchase-lead { margin-block: 18px; }
+.purchase-lead p { margin: 6px 0 0; font-size: 14px; }
+.purchase-matches article, .purchase-matches img { max-width: 100%; }
+.purchase-selection, .purchase-review { min-inline-size: 0; margin-inline: 0; }
+.situations { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.situations button { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: #fffdfa; color: inherit; font-weight: 550; cursor: pointer; }
+.situations button[aria-pressed="true"] { background: #e5eadf; border-color: #333b31; }
+.situations button:hover { border-color: var(--accent); }
+.active-filters { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.active-filters button { max-width: 100%; padding: 8px 13px; border-radius: 25px; border: 1px solid var(--line); background: #fffdfa; color: var(--ink); cursor: pointer; font-size: 14px; }
+.outfit-options summary, .outfit-result summary, .purchase-scores summary { padding-block: 12px; cursor: pointer; font-weight: 550; }
+.outfit-options { border-block: 1px solid var(--line); min-width: 0; }
+.outfit-options summary { padding-block: 16px; }
+.outfit-options .outfit-card { margin-bottom: 12px; }
+.outfit-form > .primary-button, .purchase-review > .primary-button { width: 100%; border-radius: 9px; min-height: 48px; font-size: 16px; }
+.outfit-form button:disabled, .purchase-review > .primary-button:disabled { opacity: .52; cursor: default; }
+.decision-anchor { scroll-margin-top: 18px; }
+@media (max-width: 700px) {
+  .app-navigation { padding: 12px; gap: 6px; }
+  .app-navigation button { padding: 9px 6px; font-size: 14px; min-height: 44px; flex: 1 0 auto; }
+  .purchase-page, .outfits-page { padding: 24px 16px 56px; }
+  .purchase-page h1, .outfits-page h1 { font-size: 30px; letter-spacing: -.035em; }
+  .purchase-upload { margin-block: 18px; }
+  .purchase-matches article { width: calc(50% - 9px); }
+  .situations { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .outfit-form { margin-top: 20px; }
+  .outfit-result, .outfit-card { padding: 15px; }
+  .metadata-field input, .metadata-field select, .outfit-fields input, .outfit-fields select, .outfit-style select, .outfit-search { font-size: 16px; }
+}
