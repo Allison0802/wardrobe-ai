@@ -6,4 +6,5 @@ dist/
 !.env.example
 *.log
 data/
+project_reports/
 docs/superpowers/

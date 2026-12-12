@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { atomicJson, withWardrobeWrite } from "./wardrobe-storage.mjs";
 import path from "node:path";
 import sharp from "sharp";
 import { GoogleGenAI } from "@google/genai";
-import { analyzeGarments } from "./gemini-garment-analysis.mjs";
+import { cachedAnalyzeGarments } from "./gemini-garment-analysis.mjs";
+import { buildOutfitCandidates, validateOutfitRequest } from "./outfit-candidates.mjs";
 import { cropNormalizedImage, normalizeUploadedImage } from "./image-normalization.mjs";
 import { GarmentValidationError, validateGarmentMetadata, validateGarmentPatch } from "../shared/garment-taxonomy.mjs";
 
@@ -244,17 +246,6 @@ async function verifyNoChromaSpill(bytes, key) {
   return { contaminatedPixels, maxSpill };
 }
 
-async function atomicJson(file, value) {
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`);
-  try {
-    await rename(tmp, file);
-  } catch (error) {
-    await rm(tmp, { force: true });
-    throw error;
-  }
-}
-
 function stageState() {
   return { status: "pending", decision: null, attempts: 0, assetUrl: null, failedAssetUrl: null, cleanupPreviewUrl: null, cleanupTolerance: 46, cleanupDiagnostics: null, error: null, prompt: null, updatedAt: null };
 }
@@ -283,17 +274,13 @@ async function openAIEdit({ key, baseUrl, model, prompt, images, size, backgroun
 
 export function wardrobeImportApi(options = {}) {
   let root;
+  let dataDir;
   let jobsDir;
   let sourcesDir;
   let importedFile;
   let libraryAssetDir;
   const running = new Map();
-  let libraryWrite = Promise.resolve();
-  function withLibraryWrite(task) {
-    const next = libraryWrite.then(task);
-    libraryWrite = next.catch(() => {});
-    return next;
-  }
+  const withLibraryWrite = task => withWardrobeWrite(dataDir, task);
   const setting = (name, fallback = "") => options.env?.[name] || process.env[name] || fallback;
   const apiBaseUrl = () => setting("OPENAI_API_BASE_URL", "https://api.openai.com/v1").replace(/\/$/, "");
 
@@ -337,7 +324,11 @@ export function wardrobeImportApi(options = {}) {
     catch (error) { if (error.code === "ENOENT") return []; throw error; }
   }
 
-  async function persistImported(job, includeModeled = false) {
+  function persistImported(job, includeModeled = false) {
+    return withLibraryWrite(() => writeImported(job, includeModeled));
+  }
+
+  async function writeImported(job, includeModeled = false) {
     const id = `import-${job.id}`;
     await mkdir(libraryAssetDir, { recursive: true });
     const garmentName = `${id}-garment.png`;
@@ -357,24 +348,92 @@ export function wardrobeImportApi(options = {}) {
       await copyFile(path.join(jobsDir, job.id, modeledSource), path.join(libraryAssetDir, modeledName));
       modeledImage = `${LIBRARY_ASSET_ROOT}/${modeledName}`;
     }
-    return withLibraryWrite(async () => {
-      const metadata = validateGarmentMetadata(job.metadata);
-      const records = await loadImported();
-      const existing = records.find((record) => record.id === id);
-      const record = {
-        ...existing,
-        id,
-        metadata,
-        name: metadata.name,
-        image: `${LIBRARY_ASSET_ROOT}/${garmentName}`,
-        thumbnail: `${LIBRARY_ASSET_ROOT}/${garmentName}`,
-        modeledImage: modeledImage || existing?.modeledImage || null,
-        sourceId: job.sourceId,
-        importJobId: job.id,
-      };
-      await atomicJson(importedFile, [...records.filter((item) => item.id !== id), record]);
-      return record;
+    const metadata = validateGarmentMetadata(job.metadata);
+    const records = await loadImported();
+    const existing = records.find((record) => record.id === id);
+    const record = {
+      ...existing, id, metadata, name: metadata.name,
+      image: `${LIBRARY_ASSET_ROOT}/${garmentName}`,
+      thumbnail: `${LIBRARY_ASSET_ROOT}/${garmentName}`,
+      modeledImage: modeledImage || existing?.modeledImage || null,
+      sourceId: job.sourceId, importJobId: job.id,
+    };
+    await atomicJson(importedFile, [...records.filter((item) => item.id !== id), record]);
+    return record;
+  }
+
+  // Candidate IDs double as import IDs. The library queue covers the check,
+  // asset handoff and write, so two confirmations cannot replace later edits.
+  async function confirmPurchase({ candidateId: id, confirmed, metadata: edits }) {
+    if (confirmed !== true || typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id)) {
+      throw Object.assign(new Error("Confirm the selected purchase first."), { status: 400 });
+    }
+    const candidateDir = path.join(dataDir, "purchase-candidates", id);
+    const saved = JSON.parse(await readFile(path.join(candidateDir, "candidate.json"), "utf8"));
+    const existing = (await loadImported()).find(record => record.id === `import-${id}`);
+    if (existing) return existing;
+    if (await loadJob(id)) throw Object.assign(new Error("This purchase was already imported and removed."), { status: 409 });
+    const metadata = mergeMetadata(saved.metadata, edits === undefined ? {} : validateGarmentPatch(edits));
+    const sourceId = saved.sourceId;
+    const from = path.join(dataDir, "purchase-sources", sourceId);
+    const original = (await readdir(from)).find(file => /^original\.(jpeg|png|webp|heic|heif)$/.test(file));
+    if (!original) throw Object.assign(new Error("Purchase source is missing."), { status: 404 });
+    const to = path.join(sourcesDir, sourceId);
+    await mkdir(to, { recursive: true });
+    for (const file of [original, "normalized.webp"]) await copyFile(path.join(from, file), path.join(to, file));
+    const now = new Date().toISOString();
+    await atomicJson(path.join(to, "source.json"), {
+      id: sourceId, originalAssetUrl: `/api/import/sources/${sourceId}/${original}`,
+      normalizedAssetUrl: `/api/import/sources/${sourceId}/normalized.webp`,
+      originalMimeType: `image/${path.extname(original).slice(1)}`, normalizedMimeType: "image/webp",
+      filename: saved.filename || original, createdAt: now,
     });
+    const dir = path.join(jobsDir, id);
+    await mkdir(dir, { recursive: true });
+    await copyFile(path.join(candidateDir, "crop.webp"), path.join(dir, "crop.webp"));
+    const cropAssetUrl = `${ASSET_ROOT}/${id}/crop.webp`;
+    const crop = { ...stageState(), status: "approved", decision: "approved", assetUrl: cropAssetUrl, updatedAt: now };
+    const job = { id, sourceId, status: "complete", metadata, cropAssetUrl, createdAt: now,
+      stages: { crop, garment: stageState(), modeled: stageState() }, internal: { cropFile: "crop.webp" } };
+    const record = await writeImported(job);
+    await saveJob(job);
+    return record;
+  }
+
+  async function savedLooks(input) {
+    const file = path.join(dataDir, "saved-looks.json");
+    let looks;
+    try { looks = JSON.parse(await readFile(file, "utf8")); }
+    catch (error) { if (error.code !== "ENOENT") throw error; looks = []; }
+    if (input === undefined) return looks;
+    const invalid = message => Object.assign(new Error(message), { status: 400 });
+    const owned = new Map((await loadImported()).map(item => [item.id, item]));
+    if (input?.action === "save") {
+      const { itemIds, situation } = input;
+      if (!Array.isArray(itemIds) || !itemIds.length || itemIds.length > 5 || new Set(itemIds).size !== itemIds.length ||
+          !itemIds.every(id => owned.has(id))) throw invalid("Choose an outfit made of current wardrobe pieces.");
+      const pieces = itemIds.map(id => owned.get(id));
+      let request;
+      try { request = validateOutfitRequest({ situation, requiredItemIds: itemIds }); }
+      catch (error) { throw invalid(error.message); }
+      if (!buildOutfitCandidates(request, pieces).length) throw invalid("These pieces no longer form an outfit.");
+      const id = [...itemIds].sort().join("|");
+      const previous = looks.find(look => look.id === id);
+      const look = { ...previous, id, situation: request.situation, itemIds, hidden: false,
+        names: pieces.map(item => item.metadata.name) };
+      looks = [look, ...looks.filter(entry => entry.id !== id)];
+    } else {
+      const look = looks.find(entry => entry.id === input?.id);
+      if (!look) throw invalid("Saved look not found.");
+      if (input.action === "wear") {
+        if (!look.itemIds.every(id => owned.has(id))) throw invalid("This look is missing a piece.");
+        look.lastWorn = new Date().toISOString();
+      } else if (input.action === "hide" || input.action === "restore") {
+        look.hidden = input.action === "hide";
+      } else throw invalid("Choose a saved look action.");
+    }
+    await atomicJson(file, looks);
+    return looks;
   }
 
   async function generate(job, stageName) {
@@ -450,6 +509,16 @@ export function wardrobeImportApi(options = {}) {
     const url = new URL(req.url, "http://localhost");
     if (!url.pathname.startsWith("/api/import/")) return next();
     try {
+      if (url.pathname === "/api/import/looks") {
+        if (req.method === "GET") return json(res, 200, await savedLooks());
+        if (req.method !== "POST") return json(res, 405, { error: "Method not allowed." });
+        const input = await body(req, 8192);
+        return json(res, 200, await withLibraryWrite(() => savedLooks(input)));
+      }
+      if (url.pathname === "/api/import/purchase" && req.method === "POST") {
+        const input = await body(req);
+        return json(res, 200, await withLibraryWrite(() => confirmPurchase(input || {})));
+      }
       if (url.pathname === "/api/import/wardrobe" && req.method === "GET") {
         return json(res, 200, await loadImported());
       }
@@ -531,7 +600,7 @@ export function wardrobeImportApi(options = {}) {
         catch (error) { throw Object.assign(error, { status: 400 }); }
         const model = setting("GEMINI_VISION_MODEL", "gemini-3.1-flash-lite");
         let detected;
-        try { detected = await analyzeGarments({ imageBytes: normalized.bytes, mimeType: normalized.mimeType, model }, options.geminiClient || new GoogleGenAI({ apiKey: setting("GEMINI_API_KEY") })); }
+        try { detected = await cachedAnalyzeGarments({ original: image.data, dataDir, imageBytes: normalized.bytes, mimeType: normalized.mimeType, model }, options.geminiClient || new GoogleGenAI({ apiKey: setting("GEMINI_API_KEY") })); }
         catch (error) {
           if (error instanceof GarmentValidationError || /malformed JSON|invalid item list/.test(error.message)) error.status = 502;
           throw error;
@@ -681,7 +750,7 @@ export function wardrobeImportApi(options = {}) {
     apply: "serve",
     async configResolved(config) {
       root = config.root;
-      const dataDir = path.resolve(root, setting("WARDROBE_DATA_DIR", "data"));
+      dataDir = path.resolve(root, setting("WARDROBE_DATA_DIR", "data"));
       jobsDir = path.join(dataDir, "jobs");
       sourcesDir = path.join(dataDir, "sources");
       importedFile = path.join(dataDir, "library.json");

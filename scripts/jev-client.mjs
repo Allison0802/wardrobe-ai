@@ -54,10 +54,10 @@ export function scoreResult(answer, rubric) {
     uncertain: answer.confidence < 0.70 };
 }
 
-export async function evaluatePurchase(input, { client, apiKey } = {}) {
+export async function evaluatePurchase(input, { client, apiKey, model } = {}) {
   const request = buildPurchaseRequest(input);
   const service = client ?? new TypeSafeClient({ apiKey: apiKey ?? process.env.TYPESAFE_API_KEY });
-  const response = await service.systemOne(request);
+  const response = await service.systemOne({ ...request, ...(model ? { model } : {}) });
   const answers = response?.answers;
   if (!answers || !Object.keys(request.questions).every((key) => Object.hasOwn(answers, key))) throw new Error('Missing JEV answers');
   const dimensions = Object.fromEntries(Object.keys(RUBRICS).map((name) => [name, scoreResult(answers[name], RUBRICS[name])]));

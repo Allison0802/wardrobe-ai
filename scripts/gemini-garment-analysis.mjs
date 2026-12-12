@@ -1,4 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { fingerprint, resultCache } from './result-cache.mjs';
 import {
   GARMENT_JSON_SCHEMA, CATEGORIES, SUBCATEGORIES, HUES, SATURATIONS, VALUES,
   FITS, MATERIALS, TEXTURES, PATTERNS, LENGTHS, WARMTHS, STYLE_LABELS,
@@ -28,6 +31,16 @@ garmentProperties.color.properties.value.enum = VALUES;
 garmentProperties.physical.properties.material.items.enum = MATERIALS;
 garmentProperties.physical.properties.length.enum = LENGTHS;
 garmentProperties.physical.properties.warmth.enum = WARMTHS;
+
+const cachedAnalysis = resultCache();
+export function cachedAnalyzeGarments({ original, dataDir, imageBytes, mimeType, model }, client) {
+  if (!(original instanceof Uint8Array) || !original.length || typeof dataDir !== 'string' || !dataDir) {
+    throw new Error('Original image bytes and data directory are required');
+  }
+  const digest = createHash('sha256').update(original).digest('hex');
+  const key = fingerprint([path.resolve(dataDir), digest, mimeType, model, PROMPT, GARMENT_JSON_SCHEMA, responseSchema]);
+  return cachedAnalysis(key, () => analyzeGarments({ imageBytes, mimeType, model }, client));
+}
 
 export async function analyzeGarments({ imageBytes, mimeType, model }, client) {
   if (!client && !process.env.GEMINI_API_KEY?.trim()) throw new Error('GEMINI_API_KEY is required for garment analysis');

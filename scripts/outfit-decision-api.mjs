@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { TypeSafeClient, score } from '@typesafe-ai/sdk';
-import { buildOutfitCandidates, validateOutfitRequest } from './outfit-candidates.mjs';
+import { buildOutfitCandidates, explainOutfitConflict, validateOutfitRequest } from './outfit-candidates.mjs';
+import { fingerprint, resultCache } from './result-cache.mjs';
 import { decisionMetadata } from './wardrobe-retrieval.mjs';
 import { scoreResult } from './jev-client.mjs';
 
@@ -39,11 +40,11 @@ export function buildOutfitRankingRequest({ request: rawRequest, candidates }) {
   return { state, questions, keys };
 }
 
-export async function rankOutfits(input, { client, apiKey, limit = 5 } = {}) {
+export async function rankOutfits(input, { client, apiKey, model, limit = 5 } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 24) throw new Error('Ranking limit must be 1 to 24.');
   const { state, questions, keys } = buildOutfitRankingRequest(input);
   const service = client ?? new TypeSafeClient({ apiKey: apiKey ?? process.env.TYPESAFE_API_KEY });
-  const response = await service.systemOne({ state, questions });
+  const response = await service.systemOne({ state, questions, model });
   if (!response?.answers || !Object.keys(questions).every(key => Object.hasOwn(response.answers, key))) throw new Error('Missing JEV answers');
   return state.candidates.map((candidate, index) => {
     const dimensions = Object.fromEntries(keys.map(name => [name, scoreResult(response.answers[`outfit_${index}_${name}`], RUBRICS[name])]));
@@ -62,24 +63,76 @@ async function body(req) {
   for await (const chunk of req) { size += chunk.length; if (size > 64 * 1024) throw new Error('Outfit request too large.'); chunks.push(chunk); }
   return JSON.parse(Buffer.concat(chunks).toString());
 }
+function normalizedRequest(input) {
+  const request = validateOutfitRequest(input);
+  request.requiredItemIds.sort();
+  for (const key of ['weather', 'preferredStyle']) {
+    if (request[key]) request[key] = Object.fromEntries(Object.entries(request[key]).sort());
+  }
+  return request;
+}
+
+// Keep the wider review if a short batch would lose useful alternatives for
+// a stated target. This only controls sampling. JEV still scores every look.
+function batchSize(pool, request) {
+  const targets = Object.entries(request.preferredStyle || {});
+  if (pool.length <= 6 || (!targets.length && !(request.temperatureF >= 80))) return 6;
+  const matches = candidate => candidate.items.every(({ metadata }) => {
+    if (metadata.category === 'outerwear' && request.temperatureF >= 80) return false;
+    if (!['one_piece', 'top', 'bottom'].includes(metadata.category)) return true;
+    return targets.every(([key, target]) => Math.abs(metadata.style[key] - target) <= 1);
+  });
+  const short = pool.slice(0, 6).filter(matches).length;
+  return short < 3 && pool.slice(6).some(matches) ? 24 : 6;
+}
+
 export function outfitDecisionApi(options = {}) {
   let dataDir;
+  const cached = resultCache();
   const setting = (key, fallback = '') => options.env?.[key] || process.env[key] || fallback;
+  async function wardrobe() {
+    let owned;
+    try { owned = JSON.parse(await readFile(path.join(dataDir, 'library.json'))); }
+    catch (error) { if (error.code === 'ENOENT') owned = []; else throw error; }
+    const decisions = owned.map(({ id, metadata }) => ({ id, metadata: decisionMetadata(metadata) }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    return { owned, key: fingerprint(decisions) };
+  }
   async function middleware(req, res, next) {
     if (new URL(req.url, 'http://localhost').pathname !== '/api/outfits/rank') return next();
     if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed.' });
     try {
-      const request = validateOutfitRequest(await body(req));
-      let owned;
-      try { owned = JSON.parse(await readFile(path.join(dataDir, 'library.json'))); }
-      catch (error) { if (error.code === 'ENOENT') owned = []; else throw error; }
-      const candidates = buildOutfitCandidates(request, owned);
-      if (!candidates.length) return json(res, 422, { error: 'No outfit satisfies the selected required items and temperature. Try removing a required piece or changing the temperature.' });
+      const input = await body(req);
+      const request = normalizedRequest(input);
+      const batch = input.batch ?? 0;
+      if (!Number.isInteger(batch) || batch < 0 || batch > 3) return json(res, 400, { error: 'Invalid search batch.' });
+      const { owned, key } = await wardrobe();
+      if (request.requiredItemIds.some(id => !owned.some(item => item.id === id))) {
+        return json(res, 400, { error: 'A required piece is missing from your wardrobe. Remove it and try again.' });
+      }
+      const pool = buildOutfitCandidates(request, owned);
+      if (!pool.length) return json(res, 422, { error: 'No outfit satisfies these choices. ' + explainOutfitConflict(request, owned) });
+      const size = batchSize(pool, request);
+      const end = (batch + 1) * size;
+      const candidates = pool.slice(batch * size, end);
+      if (!candidates.length) return json(res, 422, { error: 'No more combinations. Try changing your preferences.' });
+      const model = setting('TYPESAFE_DEFAULT_MODEL', 'jev-latest');
+      const cacheKey = fingerprint(['outfits-v2', RULES, LABELS, RUBRICS, model, key, request, candidates.map(c => c.itemIds)]);
       let ranked;
-      try { ranked = await rankOutfits({ request, candidates }, { client: options.jevClient, apiKey: setting('TYPESAFE_API_KEY') }); }
+      try {
+        ranked = await cached(cacheKey, () => rankOutfits({ request, candidates }, {
+          client: options.jevClient, apiKey: setting('TYPESAFE_API_KEY'), model, limit: candidates.length,
+        }));
+      }
       catch { return json(res, 503, { error: 'Outfit ranking unavailable. Check the TypeSafe service and TYPESAFE_API_KEY, then try again.' }); }
-      const byId = new Map(owned.map(item => [item.id, item]));
-      return json(res, 200, { candidateCount: candidates.length, outfits: ranked.map(outfit => ({ ...outfit, items: outfit.itemIds.map(id => { const item = byId.get(id); return { id, name: item.metadata.name, image: item.thumbnail || item.image, category: item.metadata.category }; }) })) });
+      const current = await wardrobe();
+      if (current.key !== key) return json(res, 409, { error: 'Your wardrobe changed. Search again for current looks.' });
+      const byId = new Map(current.owned.map(item => [item.id, item]));
+      return json(res, 200, { candidateCount: candidates.length, nextBatch: end < pool.length ? batch + 1 : null,
+        outfits: ranked.map(outfit => ({ ...outfit, items: outfit.itemIds.map(id => {
+          const item = byId.get(id);
+          return { id, name: item.metadata.name, image: item.thumbnail || item.image, category: item.metadata.category };
+        }) })) });
     } catch (error) {
       return json(res, error instanceof SyntaxError ? 400 : /request|situation|temperature|weather|Style|Required|wardrobe|ID|too large/i.test(error.message) ? 400 : 500, { error: error.message });
     }

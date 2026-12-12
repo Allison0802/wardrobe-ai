@@ -4,7 +4,7 @@ import { decisionMetadata } from './wardrobe-retrieval.mjs';
 export function validateOutfitRequest(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('An outfit request is required.');
   const situation = typeof request.situation === 'string' ? request.situation.trim() : '';
-  if (typeof situation !== 'string' || !situation || situation.length > 160) throw new Error('Enter a short situation (up to 160 characters).');
+  if (!situation || situation.length > 160) throw new Error('Enter a short situation (up to 160 characters).');
   const temperatureF = request.temperatureF;
   if (temperatureF !== undefined && (typeof temperatureF !== 'number' || !Number.isFinite(temperatureF) || temperatureF < -40 || temperatureF > 140)) throw new Error('Enter a valid temperature in °F.');
   const weather = request.weather;
@@ -17,60 +17,144 @@ export function validateOutfitRequest(request) {
   return { situation, ...(temperatureF === undefined ? {} : { temperatureF }), ...(weatherValue && Object.keys(weatherValue).length ? { weather: weatherValue } : {}), ...(Object.keys(preferredStyle).length ? { preferredStyle } : {}), requiredItemIds: [...new Set(requiredItemIds)] };
 }
 
+const roleNames = ['top', 'bottom', 'one_piece', 'outerwear', 'shoes', 'accessory'];
 const signature = items => items.map(item => item.id).sort().join('|');
-const tokens = candidate => {
-  const items = candidate.items;
-  return new Set([
-    ...items.map(item => `hue:${item.metadata.color.hue}`),
-    ...items.map(item => `formality:${item.metadata.style.formality}`),
-    ...items.map(item => `expression:${item.metadata.style.expression}`),
-    `outerwear:${items.some(item => item.metadata.category === 'outerwear')}`,
-  ]);
-};
+const isWarm = item => ordinal.warmth[item.metadata.physical.warmth] >= ordinal.warmth.warm;
 
-export function buildOutfitCandidates(rawRequest, ownedItems) {
+function prepare(rawRequest, ownedItems) {
   const request = validateOutfitRequest(rawRequest);
   if (!Array.isArray(ownedItems)) throw new Error('Owned wardrobe must be an array.');
-  const ids = new Set();
-  const roles = Object.fromEntries(['top', 'bottom', 'one_piece', 'outerwear', 'shoes', 'accessory'].map(role => [role, []]));
+  const roles = Object.fromEntries(roleNames.map(role => [role, []]));
+  const byId = new Map();
   for (const item of ownedItems) {
-    if (typeof item?.id !== 'string' || !item.id.trim() || ids.has(item.id)) throw new Error('Owned wardrobe IDs must be unique and nonempty.');
-    ids.add(item.id);
-    const metadata = decisionMetadata(item.metadata);
-    roles[metadata.category].push({ id: item.id, metadata });
+    if (typeof item?.id !== 'string' || !item.id.trim() || byId.has(item.id)) throw new Error('Owned wardrobe IDs must be unique and nonempty.');
+    const projected = { id: item.id, metadata: decisionMetadata(item.metadata) };
+    byId.set(item.id, projected);
+    roles[projected.metadata.category].push(projected);
   }
-  for (const id of request.requiredItemIds) if (!ids.has(id)) throw new Error(`Required item ${id} is missing from the owned wardrobe.`);
-  for (const group of Object.values(roles)) group.sort((a, b) => a.id.localeCompare(b.id));
-  const required = new Set(request.requiredItemIds);
-  const choices = group => [null, ...group];
-  const all = new Map();
-  const add = items => {
-    const present = items.filter(Boolean);
-    if (!request.requiredItemIds.every(id => present.some(item => item.id === id))) return;
-    const temp = request.temperatureF;
-    if (temp !== undefined) {
-      const clothing = present.filter(item => ['top', 'bottom', 'one_piece', 'outerwear'].includes(item.metadata.category));
-      if (temp >= 80 && clothing.some(item => ordinal.warmth[item.metadata.physical.warmth] >= ordinal.warmth.warm)) return;
-      if (temp <= 50 && !clothing.some(item => ordinal.warmth[item.metadata.physical.warmth] >= ordinal.warmth.warm || item.metadata.category === 'outerwear')) return;
-      if (temp <= 35 && !present.some(item => item.metadata.category === 'outerwear')) return;
+  const required = {};
+  for (const id of request.requiredItemIds) {
+    const item = byId.get(id);
+    if (!item) throw new Error(`Required item ${id} is missing from the owned wardrobe.`);
+    const role = item.metadata.category;
+    if (required[role]) return { request, roles, conflict: 'Only one piece from each clothing category can be used in an outfit. Remove one of the required pieces.' };
+    required[role] = item;
+  }
+  if (required.one_piece && (required.top || required.bottom)) return { request, roles, conflict: 'A one-piece cannot be combined with a required top or bottom. Remove one of those required pieces.' };
+  for (const role of roleNames) {
+    roles[role].sort((a, b) => a.id.localeCompare(b.id));
+    if (required[role]) roles[role] = [required[role]];
+    if (request.temperatureF >= 80 && ['top', 'bottom', 'one_piece', 'outerwear'].includes(role)) roles[role] = roles[role].filter(item => !isWarm(item));
+    if (required[role] && !roles[role].length) return { request, roles, conflict: 'A required piece is too warm for the selected temperature. Remove it or change the temperature.' };
+  }
+  return { request, roles, required };
+}
+
+function generate(prepared) {
+  const { request, roles, required } = prepared;
+  if (prepared.conflict) return [];
+  const allowPair = !required.one_piece;
+  const allowOne = !required.top && !required.bottom;
+  const outer = required.outerwear ? roles.outerwear : [null, ...roles.outerwear];
+  const shoes = required.shoes ? roles.shoes : [null, ...roles.shoes];
+  const accessories = required.accessory ? roles.accessory : [null, ...roles.accessory];
+  if (request.temperatureF <= 50 && !outer.some(Boolean)) {
+    for (const role of ['top', 'bottom', 'one_piece']) roles[role].sort((a, b) => Number(isWarm(b)) - Number(isWarm(a)) || a.id.localeCompare(b.id));
+  }
+  const bases = [];
+  // Diagonal traversal covers different tops and bottoms before filling out pairs.
+  const pairCount = allowPair ? roles.top.length * roles.bottom.length : 0;
+  const oneCount = allowOne ? roles.one_piece.length : 0;
+  const totalBases = pairCount + oneCount;
+  const exhaustive = totalBases * outer.length * shoes.length * accessories.length <= 2000;
+  const baseLimit = exhaustive ? totalBases : 256;
+  let pairIndex = 0, oneIndex = 0;
+  while (bases.length < baseLimit && (pairIndex < pairCount || oneIndex < oneCount)) {
+    if (oneIndex < oneCount) bases.push([roles.one_piece[oneIndex++]]);
+    if (bases.length >= baseLimit) break;
+    if (pairIndex < pairCount) {
+      const row = Math.floor(pairIndex / roles.top.length);
+      const col = pairIndex % roles.top.length;
+      bases.push([roles.top[col], roles.bottom[(col + row) % roles.bottom.length]]);
+      pairIndex++;
     }
-    const key = signature(present);
-    if (!all.has(key)) all.set(key, { id: key, itemIds: present.map(item => item.id), items: present });
+  }
+  const legal = (base, layer) => {
+    if (request.temperatureF <= 35 && !layer) return false;
+    if (request.temperatureF <= 50 && !layer && !base.some(isWarm)) return false;
+    return true;
   };
-  for (const top of roles.top) for (const bottom of roles.bottom) for (const outerwear of choices(roles.outerwear)) for (const shoes of choices(roles.shoes)) for (const accessory of choices(roles.accessory)) add([top, bottom, outerwear, shoes, accessory]);
-  for (const onePiece of roles.one_piece) for (const outerwear of choices(roles.outerwear)) for (const shoes of choices(roles.shoes)) for (const accessory of choices(roles.accessory)) add([onePiece, outerwear, shoes, accessory]);
-  const remaining = [...all.values()].sort((a, b) => a.id.localeCompare(b.id));
-  if (remaining.length <= 24) return remaining;
-  const selected = [], seen = new Set();
-  while (selected.length < 24) {
-    let best = 0, gain = -1;
-    for (let i = 0; i < remaining.length; i++) {
-      const next = [...tokens(remaining[i])].filter(token => !seen.has(token)).length;
-      if (next > gain) { gain = next; best = i; }
+  const feasibleBases = bases.filter(base => outer.some(layer => legal(base, layer)));
+  const candidates = new Map();
+  const add = (base, layer, shoe, accessory) => {
+    if (!legal(base, layer)) return;
+    const items = [...base, layer, shoe, accessory].filter(Boolean);
+    const id = signature(items);
+    candidates.set(id, { id, itemIds: items.map(item => item.id), items });
+  };
+  if (exhaustive) {
+    for (const base of feasibleBases) for (const layer of outer) for (const shoe of shoes) for (const accessory of accessories) add(base, layer, shoe, accessory);
+  } else {
+    // Choose bases first; cap optional combinations independently of closet size.
+    const selectedBases = diversify(feasibleBases.map(items => ({ id: signature(items), items })), 24);
+    for (let i = 0; i < selectedBases.length; i++) {
+      const base = selectedBases[i].items;
+      for (let j = 0; j < 48; j++) {
+        const layer = outer[(i + j) % outer.length];
+        const shoe = shoes[(i + j) % shoes.length];
+        const accessory = accessories[(i + j + Math.floor(j / shoes.length)) % accessories.length];
+        add(base, layer, shoe, accessory);
+        add(base, outer[0], shoe, accessories[0]);
+        add(base, layer, shoes[0], accessories[0]);
+        add(base, outer[0], shoes[0], accessory);
+      }
+      // Ensure cold requests find a feasible layer even when sampling wraps badly.
+      const layer = outer.find(layer => legal(base, layer));
+      add(base, layer, shoes[0], accessories[0]);
     }
-    const [candidate] = remaining.splice(best, 1);
+  }
+  const all = [...candidates.values()].sort((a, b) => a.id.localeCompare(b.id));
+  return diversify(all, 24);
+}
+
+function diversify(candidates, limit) {
+  const remaining = candidates.map(candidate => {
+    const categories = candidate.items.map(item => item.metadata.category);
+    const markers = [categories.includes('one_piece') ? 'one-piece' : 'separates', categories.includes('outerwear') ? 'layered' : 'unlayered'];
+    const styleMarkers = new Set(candidate.items.flatMap(item => [`hue:${item.metadata.color.hue}`, `formality:${item.metadata.style.formality}`]));
+    return { candidate, markers, styleMarkers: [...styleMarkers] };
+  });
+  const selected = [], uses = new Map(), features = new Map();
+  while (selected.length < limit && remaining.length) {
+    let best = 0, bestScore = -Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const { candidate, markers, styleMarkers } = remaining[i];
+      const score = candidate.items.reduce((sum, item) => sum + 1 / (1 + (uses.get(item.id) || 0)), 0) / Math.sqrt(candidate.items.length)
+        + markers.reduce((sum, marker) => sum + 1 / (1 + (features.get(marker) || 0)), 0)
+        + styleMarkers.reduce((sum, marker) => sum + 0.5 / (1 + (features.get(marker) || 0)), 0);
+      if (score > bestScore) { bestScore = score; best = i; }
+    }
+    const [{ candidate, markers, styleMarkers }] = remaining.splice(best, 1);
     selected.push(candidate);
-    for (const token of tokens(candidate)) seen.add(token);
+    for (const marker of [...markers, ...styleMarkers]) features.set(marker, (features.get(marker) || 0) + 1);
+    for (const item of candidate.items) uses.set(item.id, (uses.get(item.id) || 0) + 1);
   }
   return selected;
+}
+
+export function buildOutfitCandidates(request, ownedItems) {
+  return generate(prepare(request, ownedItems));
+}
+
+export function explainOutfitConflict(request, ownedItems) {
+  const prepared = prepare(request, ownedItems);
+  if (prepared.conflict) return prepared.conflict;
+  if (generate(prepared).length) return '';
+  const { roles } = prepared;
+  if ((prepared.required.top || prepared.required.bottom) && (!roles.top.length || !roles.bottom.length)) return 'The required top or bottom needs a matching bottom or top. Add the missing piece or remove the requirement.';
+  if (prepared.required.one_piece && !roles.one_piece.length) return 'The required one-piece cannot be used at the selected temperature. Change the temperature or remove the requirement.';
+  if (!roles.one_piece.length && (!roles.top.length || !roles.bottom.length)) return 'Add a one-piece or both a top and a bottom that suit the selected temperature.';
+  if (prepared.request.temperatureF <= 35 && !roles.outerwear.length) return 'The selected temperature needs an outer layer. Add one or change the temperature.';
+  if (prepared.request.temperatureF <= 50) return 'The selected temperature needs a warm piece or an outer layer. Add one or change the temperature.';
+  return 'No outfit can use those required pieces together. Remove a required piece or change the temperature.';
 }

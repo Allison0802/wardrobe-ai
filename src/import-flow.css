@@ -82,6 +82,8 @@
 .import-tray:focus-within,
 .import-tray.is-expanded { box-shadow: 0 12px 36px rgba(25, 23, 18, 0.26); }
 
+.import-first { display: flex; align-items: center; gap: 10px; min-height: 44px; border: 0; padding: 0 18px; color: inherit; background: transparent; cursor: pointer; font-weight: 550; }
+
 .import-tray__button,
 .import-icon-button {
   flex: 0 0 40px;

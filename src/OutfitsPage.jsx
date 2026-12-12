@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { STYLE_LABELS, displayGarmentValue } from '../shared/garment-taxonomy.mjs';
 
-const presets = ['Everyday', 'Work', 'Going out'];
+export const presets = ['Everyday', 'Work', 'Going out'];
 const styleFields = ['structure', 'expression', 'formality'];
 const scoreNames = { Situation: 'Situation fit', Coordination: 'Garment coordination', Practicality: 'Practicality', Weather: 'Weather / temperature fit', PreferredStyle: 'Preferred-style fit' };
 
-export function OutfitsPage({ items, onOpenItem }) {
+export function OutfitsPage({ ref, items, onOpenItem, looks, onSaveLook, savingLook }) {
   const [situation, setSituation] = useState('Everyday');
   const [custom, setCustom] = useState(false);
   const customInput = useRef(null);
+  const form = useRef(null);
   const results = useRef(null);
   useEffect(() => { if (custom) customInput.current?.focus(); }, [custom]);
   const [temperature, setTemperature] = useState('');
@@ -18,38 +19,53 @@ export function OutfitsPage({ items, onOpenItem }) {
   const [required, setRequired] = useState([]);
   const [search, setSearch] = useState('');
   const [result, setResult] = useState(null);
+  const [offset, setOffset] = useState(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (result || error) results.current?.scrollIntoView({ block: 'start' });
-  }, [result, error]);
+  }, [result, error, offset]);
   const version = useRef(0);
   useEffect(() => {
     version.current++;
+    setBusy(false);
     setResult(null);
     setError('');
     setRequired(current => current.filter(id => items.some(item => item.id === id)));
   }, [items]);
   const change = setter => value => { version.current++; setter(value); setResult(null); setError(''); };
   const toggle = id => change(setRequired)(required.includes(id) ? required.filter(value => value !== id) : [...required, id]);
-  const evaluate = async preset => {
+  const evaluate = async (preset, batch = 0, fresh = false) => {
     if (preset) {
       setCustom(false);
       setSituation(preset);
     }
-    const currentVersion = ++version.current; setBusy(true); setResult(null); setError('');
-    const request = { situation: preset || situation.trim(), requiredItemIds: required };
-    if (temperature !== '') request.temperatureF = Number(temperature);
-    if (weather || weatherNote.trim()) request.weather = { ...(weather ? { condition: weather } : {}), ...(weatherNote.trim() ? { note: weatherNote.trim() } : {}) };
-    if (Object.keys(style).length) request.preferredStyle = style;
+    const currentVersion = ++version.current; setBusy(true); setError('');
+    if (!batch) setResult(null);
+    const request = { situation: preset || situation.trim(), requiredItemIds: fresh ? [] : required, batch };
+    if (!fresh) {
+      if (temperature !== '') request.temperatureF = Number(temperature);
+      if (weather || weatherNote.trim()) request.weather = { ...(weather ? { condition: weather } : {}), ...(weatherNote.trim() ? { note: weatherNote.trim() } : {}) };
+      if (Object.keys(style).length) request.preferredStyle = style;
+    }
     try {
       const response = await fetch('/api/outfits/rank', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Could not rank outfits.');
-      if (version.current === currentVersion) setResult(data);
+      if (version.current === currentVersion) { setOffset(0); setResult(data); }
     } catch (failure) { if (version.current === currentVersion) setError(failure.message); }
-    finally { setBusy(false); }
+    finally { if (version.current === currentVersion) setBusy(false); }
   };
+  useImperativeHandle(ref, () => ({
+    start({ preset, itemId }) {
+      version.current++;
+      setBusy(false); setResult(null); setError(''); setSearch('');
+      setTemperature(''); setWeather(''); setWeatherNote(''); setStyle({});
+      setCustom(false); setSituation(preset || 'Everyday'); setRequired(itemId ? [itemId] : []);
+      form.current.querySelector('details').open = false;
+      if (preset) evaluate(preset, 0, true);
+    },
+  }));
   const visible = items.filter(item => `${item.metadata?.name || ''} ${item.metadata?.subcategory || ''}`.toLowerCase().includes(search.toLowerCase()));
   const setPreference = (field, value) => {
     const next = { ...style };
@@ -66,7 +82,7 @@ export function OutfitsPage({ items, onOpenItem }) {
   ].filter(Boolean);
   return <main className="outfits-page">
     <header><p className="purchase-eyebrow">From your wardrobe</p><h1>Outfits</h1><p>Choose a situation to see looks from your closet.</p></header>
-    <form onSubmit={event => { event.preventDefault(); evaluate(); }}
+    <form ref={form} onSubmit={event => { event.preventDefault(); evaluate(); }}
       onInvalidCapture={event => { const details = event.target.closest('details'); if (details) details.open = true; }} className="outfit-form">
       <fieldset className="outfit-inputs" disabled={busy}>
         <div className="situations">
@@ -100,16 +116,31 @@ export function OutfitsPage({ items, onOpenItem }) {
       {error && <p className="purchase-error" role="alert">{error}</p>}
       {result && <section className="outfit-results" aria-label="Ranked outfits">
         <h2>Looks for {situation.trim()}</h2>
-        <div className="outfit-result-grid">{result.outfits.map((outfit, index) => {
+        <div className="look-navigation">
+          <span aria-live="polite">{offset + 1}–{Math.min(offset + 3, result.outfits.length)} of {result.outfits.length}</span>
+          {offset > 0 && <button className="secondary-button" onClick={() => setOffset(offset - 3)}>Previous</button>}
+          {offset + 3 < result.outfits.length
+            ? <button className="primary-button" onClick={() => setOffset(offset + 3)}>Another</button>
+            : <button className="primary-button" disabled={busy} onClick={() => {
+              if (result.nextBatch != null) evaluate(null, result.nextBatch);
+              else { setResult(null); form.current.scrollIntoView(); }
+            }}>{busy ? 'Searching…' : 'New search'}</button>}
+        </div>
+        <div className="outfit-result-grid">{result.outfits.slice(offset, offset + 3).map((outfit, index) => {
           const uncertain = Object.keys(outfit.dimensions).filter(name => outfit.dimensions[name].uncertain);
+          const saved = looks.some(look => look.id === outfit.id && !look.hidden);
           return <article className="outfit-result" key={outfit.id}>
-            <div className="outfit-result-heading"><h3>Look {index + 1}</h3><strong>Mean {outfit.mean.toFixed(2)} / 5</strong></div>
+            <div className="outfit-result-heading"><h3>Look {offset + index + 1}</h3><strong>Mean {outfit.mean.toFixed(2)} / 5</strong></div>
             <div className="outfit-pieces">{outfit.items.map(item =>
               <button type="button" key={item.id} onClick={() => onOpenItem(item.id)} aria-label={`Open ${item.name} in editor`}>
                 <img src={item.image} alt={item.name} /><span>{item.name}</span>
               </button>)}</div>
             <p>{outfit.reason}</p>
             {!!uncertain.length && <p className="review-flags">Uncertain · {uncertain.map(key => scoreNames[key]).join(', ')}</p>}
+            <button className="secondary-button save-look" disabled={saved || savingLook} onClick={async () => {
+              try { await onSaveLook({ action: 'save', situation, itemIds: outfit.itemIds }); }
+              catch (failure) { setError(failure.message); }
+            }}>{saved ? 'Saved in wardrobe' : 'Save look'}</button>
             <details><summary>Scores and confidence</summary>
               <div className="outfit-scores">{Object.entries(outfit.dimensions).map(([name, score]) =>
                 <span key={name}>{scoreNames[name]} <strong>{score.score.toFixed(2)} / 5</strong>

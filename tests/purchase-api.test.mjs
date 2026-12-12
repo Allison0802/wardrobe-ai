@@ -7,6 +7,8 @@ import { Readable } from 'node:stream';
 import sharp from 'sharp';
 import { TypeSafeClient } from '@typesafe-ai/sdk';
 import { purchaseEvaluationApi } from '../scripts/purchase-evaluation-api.mjs';
+import { wardrobeImportApi } from '../scripts/import-job-api.mjs';
+import { cachedAnalyzeGarments } from '../scripts/gemini-garment-analysis.mjs';
 
 const garment = (name, category = 'top', box = [0, 0, 1000, 1000]) => ({
   name, category, subcategory: category === 'bottom' ? 'trousers' : 'shirt',
@@ -38,19 +40,28 @@ async function fixture({ jevClient, items } = {}) {
     jevClient: jevClient ?? { async systemOne(request) { evaluationRequests.push(request); return { answers: answersFor(request) }; } },
   });
   await plugin.configResolved({ root });
-  let handler;
+  let handler, imports;
   plugin.configureServer({ middlewares: { use(fn) { handler = fn; } } });
+  async function enableImports() {
+    const importPlugin = wardrobeImportApi({
+      env: { WARDROBE_DATA_DIR: 'data', GEMINI_VISION_MODEL: 'test-vision', GEMINI_API_KEY: 'mock', WARDROBE_ENABLE_GENERATED_IMAGES: 'false' },
+      geminiClient: { models: { async generateContent() { throw new Error('Unexpected reanalysis'); } } },
+    });
+    await importPlugin.configResolved({ root });
+    importPlugin.configureServer({ middlewares: { use(fn) { imports = fn; } } });
+  }
   async function request(method, url, payload) {
     const req = Readable.from(payload === undefined ? [] : [Buffer.from(JSON.stringify(payload))]);
     req.method = method; req.url = url;
     const headers = {};
     const res = { statusCode: 200, setHeader(key, value) { headers[key.toLowerCase()] = value; }, end(value) { this.value = value; } };
-    await handler(req, res, () => { throw new Error('Unmatched route'); });
+    const route = url.startsWith('/api/import/') ? imports : handler;
+    await route(req, res, () => { throw new Error('Unmatched route'); });
     return { status: res.statusCode, headers, value: headers['content-type']?.startsWith('application/json') ? JSON.parse(res.value) : res.value };
   }
   const red = await sharp({ create: { width: 100, height: 50, channels: 3, background: 'red' } }).png().toBuffer();
   const photo = await sharp({ create: { width: 200, height: 100, channels: 3, background: 'blue' } }).composite([{ input: red, left: 0, top: 0 }]).png().toBuffer();
-  return { root, dataDir, libraryBytes, analysisRequests, evaluationRequests, request, photo,
+  return { root, dataDir, libraryBytes, analysisRequests, evaluationRequests, request, photo, enableImports,
     upload: () => request('POST', '/api/purchase/candidates', { filename: 'PRIVATE photo.png', imageDataUrl: `data:image/png;base64,${photo.toString('base64')}` }),
     unchangedLibrary: async () => assert.deepEqual(await readFile(path.join(dataDir, 'library.json')), libraryBytes),
     close: () => rm(root, { recursive: true, force: true }),
@@ -72,6 +83,7 @@ test('multi-candidate purchase import preserves pixels and source, excludes obje
     for (const [index, candidate] of candidates.entries()) {
       const saved = JSON.parse(await readFile(path.join(f.dataDir, 'purchase-candidates', candidate.id, 'candidate.json')));
       assert.equal(saved.sourceId, sourceId);
+      assert.equal(saved.filename, 'PRIVATE photo.png');
       const asset = await f.request('GET', candidate.cropAssetUrl);
       assert.equal(asset.headers['content-type'], 'image/webp');
       const dimensions = await sharp(asset.value).metadata();
@@ -83,6 +95,10 @@ test('multi-candidate purchase import preserves pixels and source, excludes obje
     const evaluation = { candidateId: candidates[1].id, metadata: { name: 'PRIVATE correction', color: { hue: 'red' }, physical: { fit: 'slim' } }, askingPrice: 50, currency: 'USD' };
     const first = await f.request('POST', '/api/purchase/evaluate', evaluation);
     assert.equal(first.status, 200);
+    const saved = JSON.parse(await readFile(path.join(f.dataDir, 'purchase-candidates', candidates[1].id, 'candidate.json')));
+    assert.equal(saved.metadata.name, 'PRIVATE correction');
+    assert.equal(saved.metadata.color.hue, 'red');
+    assert.equal(saved.sourceId, sourceId);
     assert.deepEqual(Object.keys(first.value.dimensions), ['Compatibility', 'Use', 'Distinctiveness', 'Value']);
     assert.equal(first.value.dimensions.Value.score, 3.4);
     assert.equal(first.value.closestItems[0].name, 'PRIVATE shirt', 'display metadata joined only after evaluation');
@@ -100,6 +116,165 @@ test('multi-candidate purchase import preserves pixels and source, excludes obje
     await f.unchangedLibrary();
     assert.deepEqual((await readdir(f.dataDir)).sort(), ['library.json', 'purchase-candidates', 'purchase-sources']);
   } finally { await f.close(); }
+});
+
+test('reuses successful analysis and evaluation, refreshing display fields and invalidating decision changes', async () => {
+  const f = await fixture();
+  try {
+    const first = await f.upload();
+    await f.upload();
+    assert.equal(f.analysisRequests.length, 1);
+    const candidateId = first.value.candidates[0].id;
+    const input = { candidateId, askingPrice: 25, currency: 'USD' };
+    assert.equal((await f.request('POST', '/api/purchase/evaluate', input)).status, 200);
+    const library = JSON.parse(f.libraryBytes);
+    library[0].metadata.name = 'Renamed shirt';
+    library[0].image = '/new.png';
+    await writeFile(path.join(f.dataDir, 'library.json'), JSON.stringify(library));
+    const again = await f.request('POST', '/api/purchase/evaluate', input);
+    assert.equal(again.value.closestItems[0].name, 'Renamed shirt');
+    assert.equal(again.value.closestItems[0].image, '/new.png');
+    assert.equal(f.evaluationRequests.length, 1);
+    await f.request('POST', '/api/purchase/evaluate', { ...input, askingPrice: 26 });
+    assert.equal(f.evaluationRequests.length, 2);
+    library[0].metadata.color.hue = 'red';
+    await writeFile(path.join(f.dataDir, 'library.json'), JSON.stringify(library));
+    await f.request('POST', '/api/purchase/evaluate', input);
+    assert.equal(f.evaluationRequests.length, 3);
+    library.splice(0, 1);
+    await writeFile(path.join(f.dataDir, 'library.json'), JSON.stringify(library));
+    const afterDelete = await f.request('POST', '/api/purchase/evaluate', input);
+    assert.equal(afterDelete.value.closestItems.length, 0);
+    assert.equal(f.evaluationRequests.length, 4);
+    const changed = await f.request('POST', '/api/purchase/evaluate', { ...input, currency: 'CAD' });
+    assert.equal(changed.value.currency, 'CAD');
+    assert.equal(f.evaluationRequests.length, 5);
+    assert.equal(f.analysisRequests.length, 1);
+  } finally { await f.close(); }
+});
+
+test('failed evaluations are retryable and stale comparisons are rejected', async () => {
+  let calls = 0, during;
+  const f = await fixture({ jevClient: { async systemOne(request) {
+    calls++;
+    if (calls === 1) throw new Error('offline');
+    if (during) await during();
+    return { answers: answersFor(request) };
+  } } });
+  try {
+    const candidateId = (await f.upload()).value.candidates[0].id;
+    const input = { candidateId, askingPrice: 25, currency: 'USD' };
+    assert.equal((await f.request('POST', '/api/purchase/evaluate', input)).status, 503);
+    during = async () => { await writeFile(path.join(f.dataDir, 'library.json'), '[]'); during = undefined; };
+    assert.equal((await f.request('POST', '/api/purchase/evaluate', input)).status, 409);
+    assert.equal((await f.request('POST', '/api/purchase/evaluate', input)).status, 200);
+    assert.equal(calls, 3);
+  } finally { await f.close(); }
+});
+
+test('analysis failures retry and image, model, and data directory changes invalidate reuse', async () => {
+  let calls = 0;
+  const client = { models: { async generateContent() {
+    calls++;
+    if (calls === 1) throw new Error('offline');
+    return { text: JSON.stringify({ items: [garment('shirt')] }) };
+  } } };
+  const args = { original: Buffer.from('original'), dataDir: '/tmp/analysis-test-a', imageBytes: Buffer.from('normalized'), mimeType: 'image/webp', model: 'test' };
+  await assert.rejects(cachedAnalyzeGarments(args, client));
+  await cachedAnalyzeGarments(args, client);
+  await cachedAnalyzeGarments(args, client);
+  assert.equal(calls, 2);
+  await cachedAnalyzeGarments({ ...args, original: Buffer.from('different') }, client);
+  await cachedAnalyzeGarments({ ...args, model: 'different' }, client);
+  await cachedAnalyzeGarments({ ...args, dataDir: '/tmp/analysis-test-b' }, client);
+  assert.equal(calls, 5);
+});
+
+test('concurrent conflicting candidate reviews cannot overwrite each other', async t => {
+  let release, calls = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await fixture({ jevClient: { async systemOne(request) {
+    if (++calls === 2) release();
+    await gate;
+    return { answers: answersFor(request) };
+  } } });
+  t.after(f.close);
+  const candidateId = (await f.upload()).value.candidates[0].id;
+  const review = hue => f.request('POST', '/api/purchase/evaluate', {
+    candidateId, metadata: { color: { hue } }, askingPrice: 40, currency: 'USD',
+  });
+  const results = await Promise.all([review('red'), review('green')]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  const stored = JSON.parse(await readFile(path.join(f.dataDir, 'purchase-candidates', candidateId, 'candidate.json')));
+  assert.equal(stored.metadata.color.hue, results[0].status === 200 ? 'red' : 'green');
+  await f.unchangedLibrary();
+});
+
+test('confirmed purchase reuses the source, exact crop and review, even under duplicate requests', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  await f.enableImports();
+  const candidate = (await f.upload()).value.candidates[1];
+  const candidateId = candidate.id;
+  const evaluate = await f.request('POST', '/api/purchase/evaluate', {
+    candidateId, metadata: { name: 'Reviewed', color: { hue: 'green' } }, askingPrice: 25, currency: 'USD',
+  });
+  assert.equal(evaluate.status, 200);
+  const buy = payload => f.request('POST', '/api/import/purchase', { candidateId, ...payload });
+  assert.equal((await buy({})).status, 400);
+  assert.equal((await buy({ confirmed: true, metadata: { bounding_box: [0, 0, 1, 1] } })).status, 400);
+  await f.unchangedLibrary();
+  const confirm = () => buy({ confirmed: true, metadata: { name: 'Final review' } });
+  const [first, second] = await Promise.all([confirm(), confirm()]);
+  assert.equal(first.status, 200);
+  assert.deepEqual(second.value, first.value);
+  const record = first.value;
+  assert.equal(record.metadata.color.hue, 'green');
+  assert.equal(record.metadata.name, 'Final review');
+  assert.deepEqual(record.metadata.bounding_box, candidate.metadata.bounding_box);
+  const source = await f.request('GET', '/api/import/sources/' + record.sourceId + '/original.png');
+  assert.deepEqual(source.value, f.photo);
+  const job = (await f.request('GET', '/api/import/jobs/' + record.importJobId)).value;
+  assert.equal(job.status, 'complete');
+  assert.deepEqual((await f.request('GET', job.cropAssetUrl)).value, (await f.request('GET', candidate.cropAssetUrl)).value);
+  const idPath = '/api/import/wardrobe/' + record.id;
+  await f.request('PATCH', idPath, { metadata: { name: 'Later edit' } });
+  await f.enableImports();
+  assert.equal((await confirm()).value.metadata.name, 'Later edit');
+  assert.equal((await f.request('GET', '/api/import/wardrobe')).value.length, 3);
+  const upload = await f.request('POST', '/api/import/jobs', { filename: 'renamed.png', imageDataUrl: 'data:image/png;base64,' + f.photo.toString('base64') });
+  assert.equal(upload.status, 202);
+  assert.equal(upload.value.jobs[1].metadata.color.hue, 'blue', 'reused analysis is independent of reviewed edits');
+  assert.equal((await f.request('DELETE', idPath)).status, 200);
+  assert.equal((await confirm()).status, 409);
+  assert.equal(f.analysisRequests.length, 1);
+  assert.equal(f.evaluationRequests.length, 1);
+});
+
+test('saved looks reopen by ID, retain missing labels, and support wear and reversible hiding', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  await f.enableImports();
+  const url = '/api/import/looks';
+  const post = payload => f.request('POST', url, payload);
+  const save = itemIds => post({ action: 'save', itemIds, situation: 'Work' });
+  assert.equal((await save(['owned-shirt'])).status, 400);
+  assert.equal((await save(['missing'])).status, 400);
+  const saved = await save(['owned-shirt', 'owned-bottom']);
+  assert.equal(saved.status, 200);
+  const [{ id }] = saved.value;
+  assert.equal((await save(['owned-bottom', 'owned-shirt'])).value.length, 1);
+  const action = action => post({ id, action });
+  assert.ok((await action('wear')).value[0].lastWorn);
+  assert.equal((await action('hide')).value[0].hidden, true);
+  assert.equal((await action('restore')).value[0].hidden, false);
+  await f.enableImports();
+  await writeFile(path.join(f.dataDir, 'library.json'), '[]');
+  const [reopened] = (await f.request('GET', url)).value;
+  assert.equal(reopened.id, id);
+  assert.deepEqual(reopened.names, ['PRIVATE trousers', 'PRIVATE shirt']);
+  assert.equal((await action('wear')).status, 400);
+  assert.equal(f.analysisRequests.length + f.evaluationRequests.length, 0);
 });
 
 test('selection, price, currency and metadata errors never call JEV or alter owned data', async () => {

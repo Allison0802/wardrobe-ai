@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { atomicJson, withWardrobeWrite } from './wardrobe-storage.mjs';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
-import { analyzeGarments } from './gemini-garment-analysis.mjs';
+import { cachedAnalyzeGarments } from './gemini-garment-analysis.mjs';
 import { normalizeUploadedImage, cropNormalizedImage } from './image-normalization.mjs';
 import { validateGarmentMetadata, validateGarmentPatch, GarmentValidationError } from '../shared/garment-taxonomy.mjs';
-import { findSimilarOwned, findCompatibilityContext } from './wardrobe-retrieval.mjs';
+import { decisionMetadata, findSimilarOwned, findCompatibilityContext } from './wardrobe-retrieval.mjs';
 import { evaluatePurchase } from './jev-client.mjs';
+import { fingerprint, resultCache } from './result-cache.mjs';
 
 const ROOT = '/api/purchase';
 const UUID = '[a-f0-9-]{36}';
@@ -32,7 +34,18 @@ async function body(req) {
 
 export function purchaseEvaluationApi(options = {}) {
   let dataDir, candidatesDir;
+  const cached = resultCache();
   const setting = (key, fallback = '') => options.env?.[key] || process.env[key] || fallback;
+  async function wardrobe() {
+    try { return JSON.parse(await readFile(path.join(dataDir, 'library.json'))); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  }
+  function evaluationInput(candidate, askingPrice, currency, owned) {
+    const project = ({ id, metadata }) => ({ id, metadata });
+    return { candidate: decisionMetadata(candidate), askingPrice, currency,
+      similarItems: findSimilarOwned(candidate, owned).map(project),
+      compatibilityItems: findCompatibilityContext(candidate, owned).map(project) };
+  }
   async function middleware(req, res, next) {
     const url = new URL(req.url, 'http://localhost');
     if (!url.pathname.startsWith(`${ROOT}/`)) return next();
@@ -53,7 +66,7 @@ export function purchaseEvaluationApi(options = {}) {
         let normalized;
         try { normalized = await normalizeUploadedImage({ bytes: original, filename: input.filename, mimeType: match[1] }); }
         catch (error) { return json(res, 400, { error: error.message }); }
-        const metadata = await analyzeGarments({ imageBytes: normalized.bytes, mimeType: normalized.mimeType, model: setting('GEMINI_VISION_MODEL', 'gemini-3.1-flash-lite') }, options.geminiClient || new GoogleGenAI({ apiKey: setting('GEMINI_API_KEY') }));
+        const metadata = await cachedAnalyzeGarments({ original, dataDir, imageBytes: normalized.bytes, mimeType: normalized.mimeType, model: setting('GEMINI_VISION_MODEL', 'gemini-3.1-flash-lite') }, options.geminiClient || new GoogleGenAI({ apiKey: setting('GEMINI_API_KEY') }));
         const sourceId = randomUUID();
         const sourceDir = path.join(dataDir, 'purchase-sources', sourceId);
         await mkdir(sourceDir, { recursive: true });
@@ -66,7 +79,7 @@ export function purchaseEvaluationApi(options = {}) {
           await mkdir(dir, { recursive: true });
           await writeFile(path.join(dir, 'crop.webp'), await cropNormalizedImage(normalized.bytes, garment.bounding_box));
           const candidate = { id, metadata: garment, cropAssetUrl: `${ROOT}/assets/${id}/crop.webp` };
-          await writeFile(path.join(dir, 'candidate.json'), JSON.stringify({ ...candidate, sourceId }));
+          await writeFile(path.join(dir, 'candidate.json'), JSON.stringify({ ...candidate, sourceId, filename: input.filename }));
           candidates.push(candidate);
         }
         return json(res, 201, { candidates });
@@ -80,20 +93,31 @@ export function purchaseEvaluationApi(options = {}) {
         for (const group of ['color', 'style', 'physical']) if (patch[group]) merged[group] = { ...saved.metadata[group], ...patch[group] };
         const candidate = validateGarmentMetadata(merged);
         if (!Number.isFinite(input.askingPrice) || input.askingPrice <= 0 || typeof input.currency !== 'string' || !/^[A-Z]{3}$/.test(input.currency)) return json(res, 400, { error: 'Enter a positive asking price and a three-letter currency code.' });
-        let owned;
-        try { owned = JSON.parse(await readFile(path.join(dataDir, 'library.json'))); }
-        catch (error) { if (error.code === 'ENOENT') owned = []; else throw error; }
-        const similarItems = findSimilarOwned(candidate, owned);
-        const compatibilityItems = findCompatibilityContext(candidate, owned);
+        const owned = await wardrobe();
+        const model = setting('TYPESAFE_DEFAULT_MODEL', 'jev-latest');
+        const evaluation = evaluationInput(candidate, input.askingPrice, input.currency, owned);
+        const keyFor = context => fingerprint(['purchase-v1', model, context]);
+        const key = keyFor(evaluation);
         let result;
-        try { result = await evaluatePurchase({ candidate, askingPrice: input.askingPrice, currency: input.currency, similarItems, compatibilityItems }, { client: options.jevClient, apiKey: setting('TYPESAFE_API_KEY') }); }
+        try { result = await cached(key, () => evaluatePurchase(evaluation, { client: options.jevClient, apiKey: setting('TYPESAFE_API_KEY'), model })); }
         catch { return json(res, 503, { error: 'Purchase evaluation unavailable. Check the TypeSafe service and TYPESAFE_API_KEY, then try again.' }); }
-        // Display fields are joined only after JEV returns; they never enter its request.
-        const display = (item) => {
-          const record = owned.find(record => record.id === item.id);
-          return { ...item, name: record.metadata.name, image: record.image };
-        };
-        return json(res, 200, { ...result, closestItems: result.closestItems.map(display), compatibility: { ...result.compatibility, items: result.compatibility.items.map(display) } });
+        return await withWardrobeWrite(dataDir, async () => {
+          const current = await wardrobe();
+          if (keyFor(evaluationInput(candidate, input.askingPrice, input.currency, current)) !== key) {
+            return json(res, 409, { error: 'Your wardrobe changed. Evaluate again for a current comparison.' });
+          }
+          const candidatePath = path.join(candidatesDir, input.candidateId, 'candidate.json');
+          const latest = JSON.parse(await readFile(candidatePath));
+          if (JSON.stringify(latest.metadata) !== JSON.stringify(candidate)) {
+            if (JSON.stringify(latest.metadata) !== JSON.stringify(saved.metadata)) return json(res, 409, { error: 'The candidate changed. Evaluate again.' });
+            await atomicJson(candidatePath, { ...latest, metadata: candidate });
+          }
+          const display = item => {
+            const record = current.find(record => record.id === item.id);
+            return { ...item, name: record.metadata.name, image: record.image };
+          };
+          return json(res, 200, { ...result, closestItems: result.closestItems.map(display), compatibility: { ...result.compatibility, items: result.compatibility.items.map(display) } });
+        });
       }
       return json(res, 404, { error: 'Purchase route not found.' });
     } catch (error) {
